@@ -22,6 +22,7 @@ INSTALLED_APPS = [
     "corsheaders",
     "rest_framework",
     "rest_framework.authtoken",
+    "audit",
     "documents",
     "schemas",
     "storage",
@@ -92,11 +93,9 @@ STORAGES = {
 
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 
-# CORS settings for Token Auth (CORS_ALLOW_CREDENTIALS must be False when CORS_ALLOW_ALL_ORIGINS is True)
 CORS_ALLOW_ALL_ORIGINS = True
 CORS_ALLOW_CREDENTIALS = False
 
-# Django REST Framework — Token & Session Authentication
 REST_FRAMEWORK = {
     "DEFAULT_AUTHENTICATION_CLASSES": [
         "rest_framework.authentication.TokenAuthentication",
@@ -107,7 +106,6 @@ REST_FRAMEWORK = {
     ],
 }
 
-# Document Verification Application Settings
 PRIVATE_STORAGE_DIR = BASE_DIR / "private_uploads"
 SAMPLE_DOCUMENTS_DIR = BASE_DIR / "sample_documents"
 ALLOWED_EXTENSIONS = {".pdf", ".png", ".jpg", ".jpeg", ".tiff", ".bmp", ".txt", ".docx"}
