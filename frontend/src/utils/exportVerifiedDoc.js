@@ -1,4 +1,4 @@
-import { Document, Packer, Paragraph, Table, TableCell, TableRow, TextRun, WidthType } from "docx";
+import { Document, Packer, Paragraph, TextRun, Table, TableRow, TableCell, WidthType } from "docx";
 import { jsPDF } from "jspdf";
 
 function triggerDownload(blob, filename) {
@@ -9,106 +9,90 @@ function triggerDownload(blob, filename) {
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);
-  URL.revokeObjectURL(url);
+  setTimeout(() => URL.revokeObjectURL(url), 100);
 }
 
-function getDynamicVerifiedFields(comparison) {
-  const rows = comparison?.rows || comparison?.comparison_result?.rows || [];
-  return rows.map((row) => {
-    const correctedValue =
-      row.document_b_display && row.document_b_display !== "Missing"
-        ? row.document_b_display
-        : row.document_a_display && row.document_a_display !== "Missing"
-        ? row.document_a_display
-        : "Missing";
+/**
+ * Builds the reconciled Document B record:
+ * - Shared attributes: corrected to match Document A (Reference)
+ * - Document B-only attributes: preserved untouched
+ */
+function buildReconciledDocument(data) {
+  const rows = data?.rows || data?.fields || data?.compared_fields || [];
+  const skipped = data?.skipped_rows || data?.ignored_unique_fields || [];
+  const entries = [];
 
-    return {
-      fieldName: row.field_name || "",
-      label: row.label || row.field_name || "Field",
-      correctedValue: String(correctedValue),
-      originalVerification: String(row.document_b_raw ?? "Missing"),
-      referenceValue: String(row.document_a_display ?? "Missing"),
-      autoCorrected: Boolean(row.auto_corrected),
-      status: row.status || "",
-    };
-  });
-}
+  rows.forEach((row) => {
+    const label = row.label || row.field_name || "Field";
+    const refVal = row.doc_a_value ?? row.reference_value ?? "";
+    const subVal = row.doc_b_value ?? row.submitted_value ?? "";
+    const wasChanged =
+      row.status === "MISMATCH" ||
+      row.status === "DISCREPANCY" ||
+      row.status === "REVIEW_REQUIRED" ||
+      String(refVal).trim() !== String(subVal).trim();
 
-export function downloadVerifiedTxt(comparison) {
-  const fields = getDynamicVerifiedFields(comparison);
-  const compId = String(comparison?.id || comparison?.comparison_id || "document").slice(0, 8);
-  const schemaName = comparison?.schema?.name || comparison?.schema_name || "Verified Document";
-
-  const lines = [
-    `VERIFIED DOCUMENT (${schemaName})`,
-    `Comparison ID: ${comparison?.id || comparison?.comparison_id || "N/A"}`,
-    "=".repeat(50),
-    "",
-    ...fields.map((f) => `${f.label}: ${f.correctedValue}`),
-    "",
-    "=".repeat(50),
-    "Auto-Correction Audit Log:",
-  ];
-
-  const corrections = fields.filter((f) => f.autoCorrected);
-  if (corrections.length === 0) {
-    lines.push("- No auto-corrections needed; all fields matched reference.");
-  } else {
-    corrections.forEach((f) => {
-      lines.push(`- ${f.label}: '${f.originalVerification}' -> '${f.correctedValue}'`);
+    entries.push({
+      label,
+      finalValue: String(refVal || subVal || "—"),
+      previousValue: String(subVal || "—"),
+      note: wasChanged
+        ? `Corrected from "${subVal}" to match Reference`
+        : "Verified (Matched Reference)",
     });
-  }
+  });
 
-  triggerDownload(new Blob([lines.join("\n")], { type: "text/plain;charset=utf-8" }), `verified_${compId}.txt`);
+  // Preserve attributes that exist only in Document B untouched
+  skipped.forEach((item) => {
+    if (item.status === "SKIPPED_ONLY_IN_B" || item.doc_b_value) {
+      const label = item.label || item.field_name || "Field";
+      entries.push({
+        label,
+        finalValue: String(item.doc_b_value ?? "—"),
+        previousValue: String(item.doc_b_value ?? "—"),
+        note: "Retained (Document B Specific)",
+      });
+    }
+  });
+
+  return entries;
 }
 
-export function downloadVerifiedCsv(comparison) {
-  const fields = getDynamicVerifiedFields(comparison);
-  const compId = String(comparison?.id || comparison?.comparison_id || "document").slice(0, 8);
-
-  const escapeCsv = (val) => `"${String(val).replace(/"/g, '""')}"`;
-  const headers = ["Field", "Verified Value", "Original Verification OCR", "Reference Value", "Auto Corrected", "Status"];
-  const csvRows = [
-    headers.map(escapeCsv).join(","),
-    ...fields.map((f) =>
-      [f.label, f.correctedValue, f.originalVerification, f.referenceValue, f.autoCorrected ? "Yes" : "No", f.status]
-        .map(escapeCsv)
-        .join(",")
-    ),
-  ];
-
-  triggerDownload(new Blob([csvRows.join("\n")], { type: "text/csv;charset=utf-8" }), `verified_${compId}.csv`);
+function getFileBase(data) {
+  const rawId = data?.comparison_id || data?.id || "document";
+  return `reconciled_${String(rawId).slice(0, 8)}`;
 }
 
-export async function downloadVerifiedDocx(comparison) {
-  const fields = getDynamicVerifiedFields(comparison);
-  const compId = String(comparison?.id || comparison?.comparison_id || "document").slice(0, 8);
-  const schemaName = comparison?.schema?.name || comparison?.schema_name || "Verified Document";
+// 1. Word (.docx)
+export async function downloadVerifiedDocx(data) {
+  const entries = buildReconciledDocument(data);
+  const compId = data?.comparison_id || data?.id || "N/A";
+  const docName = data?.doc_b_filename || "Submitted Document";
 
   const tableRows = [
     new TableRow({
-      children: ["Field", "Verified Value", "Verification Note"].map(
-        (headerText) =>
+      children: ["Attribute", "Verified Value", "Audit Note"].map(
+        (header) =>
           new TableCell({
             width: { size: 33, type: WidthType.PERCENTAGE },
-            children: [new Paragraph({ children: [new TextRun({ text: headerText, bold: true })] })],
+            children: [
+              new Paragraph({
+                children: [new TextRun({ text: header, bold: true })],
+              }),
+            ],
           })
       ),
     }),
-    ...fields.map(
-      (f) =>
+    ...entries.map(
+      (item) =>
         new TableRow({
-          children: [
-            new TableCell({ children: [new Paragraph(f.label)] }),
-            new TableCell({ children: [new Paragraph(f.correctedValue)] }),
-            new TableCell({
-              children: [
-                new Paragraph(
-                  f.autoCorrected ? `Auto-corrected from '${f.originalVerification}'` : "Matched Reference"
-                ),
-              ],
-            }),
-          ],
+          children: [item.label, item.finalValue, item.note].map(
+            (val) =>
+              new TableCell({
+                width: { size: 33, type: WidthType.PERCENTAGE },
+                children: [new Paragraph(String(val))],
+              })
+          ),
         })
     ),
   ];
@@ -118,12 +102,24 @@ export async function downloadVerifiedDocx(comparison) {
       {
         children: [
           new Paragraph({
-            children: [new TextRun({ text: `Verified Document — ${schemaName}`, bold: true, size: 32 })],
+            children: [
+              new TextRun({
+                text: "Verified & Reconciled Document",
+                bold: true,
+                size: 32,
+              }),
+            ],
           }),
           new Paragraph({
-            text: `Comparison ID: ${comparison?.id || comparison?.comparison_id || "N/A"}`,
-            spacing: { after: 240 },
+            children: [
+              new TextRun({
+                text: `Target Document: ${docName}  |  Reference ID: ${compId}`,
+                size: 20,
+                color: "555555",
+              }),
+            ],
           }),
+          new Paragraph({ text: "" }),
           new Table({
             width: { size: 100, type: WidthType.PERCENTAGE },
             rows: tableRows,
@@ -134,45 +130,84 @@ export async function downloadVerifiedDocx(comparison) {
   });
 
   const blob = await Packer.toBlob(doc);
-  triggerDownload(blob, `verified_${compId}.docx`);
+  triggerDownload(blob, `${getFileBase(data)}.docx`);
 }
 
-export function downloadVerifiedPdf(comparison) {
-  const fields = getDynamicVerifiedFields(comparison);
-  const compId = String(comparison?.id || comparison?.comparison_id || "document").slice(0, 8);
-  const schemaName = comparison?.schema?.name || comparison?.schema_name || "Verified Document";
+// 2. PDF (.pdf)
+export function downloadVerifiedPdf(data) {
+  const entries = buildReconciledDocument(data);
+  const compId = data?.comparison_id || data?.id || "N/A";
+  const docName = data?.doc_b_filename || "Submitted Document";
 
   const pdf = new jsPDF();
+  let y = 20;
+
   pdf.setFont("helvetica", "bold");
   pdf.setFontSize(16);
-  pdf.text(`Verified Document — ${schemaName}`, 14, 20);
+  pdf.text("Verified & Reconciled Document", 14, y);
+  y += 8;
 
   pdf.setFont("helvetica", "normal");
   pdf.setFontSize(10);
-  pdf.text(`Comparison ID: ${comparison?.id || comparison?.comparison_id || "N/A"}`, 14, 28);
+  pdf.setTextColor(90);
+  pdf.text(`Document: ${docName}`, 14, y);
+  y += 6;
+  pdf.text(`Verification ID: ${compId}`, 14, y);
+  y += 10;
 
-  let y = 40;
-  fields.forEach((f) => {
+  pdf.setDrawColor(180);
+  pdf.line(14, y, 196, y);
+  y += 10;
+
+  pdf.setTextColor(20);
+  entries.forEach((item) => {
     if (y > 270) {
       pdf.addPage();
       y = 20;
     }
     pdf.setFont("helvetica", "bold");
     pdf.setFontSize(11);
-    pdf.text(`${f.label}:`, 14, y);
+    pdf.text(`${item.label}:`, 14, y);
 
     pdf.setFont("helvetica", "normal");
-    pdf.text(f.correctedValue, 70, y);
-
-    if (f.autoCorrected) {
-      pdf.setFont("helvetica", "italic");
-      pdf.setFontSize(9);
-      pdf.text(`(Auto-corrected from '${f.originalVerification}')`, 70, y + 5);
-      y += 14;
-    } else {
-      y += 10;
-    }
+    pdf.text(`${item.finalValue}   (${item.note})`, 55, y);
+    y += 9;
   });
 
-  pdf.save(`verified_${compId}.pdf`);
+  pdf.save(`${getFileBase(data)}.pdf`);
+}
+
+// 3. CSV (.csv)
+export function downloadVerifiedCsv(data) {
+  const entries = buildReconciledDocument(data);
+  const header = ["Attribute", "Verified Value", "Previous Value", "Audit Note"];
+  const lines = [
+    header.join(","),
+    ...entries.map((item) =>
+      [item.label, item.finalValue, item.previousValue, item.note]
+        .map((v) => `"${String(v).replace(/"/g, '""')}"`)
+        .join(",")
+    ),
+  ];
+
+  const blob = new Blob([lines.join("\n")], { type: "text/csv;charset=utf-8;" });
+  triggerDownload(blob, `${getFileBase(data)}.csv`);
+}
+
+// 4. Plain Text (.txt)
+export function downloadVerifiedTxt(data) {
+  const entries = buildReconciledDocument(data);
+  const compId = data?.comparison_id || data?.id || "N/A";
+  const docName = data?.doc_b_filename || "Submitted Document";
+
+  const lines = [
+    "VERIFIED & RECONCILED DOCUMENT",
+    `Document: ${docName}`,
+    `Verification ID: ${compId}`,
+    "------------------------------------------------------------",
+    ...entries.map((item) => `${item.label}: ${item.finalValue}  [${item.note}]`),
+  ];
+
+  const blob = new Blob([lines.join("\n")], { type: "text/plain;charset=utf-8;" });
+  triggerDownload(blob, `${getFileBase(data)}.txt`);
 }
