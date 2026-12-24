@@ -1,96 +1,118 @@
-const API_BASE = (import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:8000').replace(/\/$/, '');
+const API_BASE = import.meta.env.VITE_API_BASE_URL || "http://127.0.0.1:8000/api";
+
+export function getAuthToken() {
+  return localStorage.getItem("docverify_token") || "";
+}
+
+export function setAuthSession(token, user) {
+  if (token) localStorage.setItem("docverify_token", token);
+  if (user) localStorage.setItem("docverify_user", JSON.stringify(user));
+}
+
+export function clearAuthSession() {
+  localStorage.removeItem("docverify_token");
+  localStorage.removeItem("docverify_user");
+}
+
+export function getStoredUser() {
+  try {
+    const raw = localStorage.getItem("docverify_user");
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+function authHeaders(extra = {}) {
+  const token = getAuthToken();
+  return {
+    ...(token ? { Authorization: `Token ${token}` } : {}),
+    ...extra,
+  };
+}
 
 async function request(path, options = {}) {
-  const res = await fetch(`${API_BASE}${path}`, options);
-  const contentType = res.headers.get('content-type') || '';
-  const data = contentType.includes('application/json') ? await res.json() : await res.text();
-  if (!res.ok) {
-    const message = (data && data.error) || (typeof data === 'string' && data) || `Request failed (${res.status})`;
-    const err = new Error(message);
-    err.status = res.status;
+  const isFormData = options.body instanceof FormData;
+  const headers = authHeaders(
+    isFormData ? options.headers || {} : { "Content-Type": "application/json", ...(options.headers || {}) }
+  );
+
+  const response = await fetch(`${API_BASE}${path}`, {
+    ...options,
+    headers,
+  });
+
+  if (response.status === 401) {
+    clearAuthSession();
+  }
+
+  const contentType = response.headers.get("content-type") || "";
+  const data = contentType.includes("application/json")
+    ? await response.json()
+    : await response.text();
+
+  if (!response.ok) {
+    const msg =
+      (typeof data === "object" && (data.error || data.detail)) ||
+      `Request failed (${response.status})`;
+    const err = new Error(msg);
     err.data = data;
+    err.status = response.status;
     throw err;
   }
+
   return data;
 }
 
 export const api = {
-  getHealth: () => request('/api/health/'),
+  // Auth
+  login: (payload) =>
+    request("/auth/login/", { method: "POST", body: JSON.stringify(payload) }),
+  signup: (payload) =>
+    request("/auth/signup/", { method: "POST", body: JSON.stringify(payload) }),
+  logout: () =>
+    request("/auth/logout/", { method: "POST" }).finally(() => clearAuthSession()),
+  getMe: () => request("/auth/me/"),
 
-  // Schemas
-  getSchemas: () => request('/api/schemas/'),
+  // Core Verification APIs
+  healthCheck: () => request("/health/"),
+  getSchemas: () => request("/schemas/"),
   createSchema: (payload) =>
-    request('/api/schemas/', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+    request("/schemas/", { method: "POST", body: JSON.stringify(payload) }),
+
+  uploadComparison: (formData) =>
+    request("/comparisons/upload/", { method: "POST", body: formData }),
+  extractComparison: (id) =>
+    request(`/comparisons/${id}/extract/`, { method: "POST" }),
+  validateComparison: (id) =>
+    request(`/comparisons/${id}/validate/`, { method: "POST" }),
+  compareComparison: (id, payload = {}) =>
+    request(`/comparisons/${id}/compare/`, {
+      method: "POST",
       body: JSON.stringify(payload),
     }),
 
-  // Samples
-  getSamples: () => request('/api/samples/'),
-  loadSample: (sampleId, fuzzyThreshold = 85) =>
-    request('/api/samples/load/', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ sample_id: sampleId, fuzzy_threshold: fuzzyThreshold }),
-    }),
-
-  // Comparisons pipeline
-  uploadComparison: (docA, docB, schemaSlug, fuzzyThreshold = 85) => {
-    const form = new FormData();
-    form.append('document_a', docA);
-    form.append('document_b', docB);
-    form.append('schema_slug', schemaSlug);
-    form.append('fuzzy_threshold', String(fuzzyThreshold));
-    return request('/api/comparisons/upload/', {
-      method: 'POST',
-      body: form,
-    });
-  },
-  extractComparison: (id) => request(`/api/comparisons/${id}/extract/`, { method: 'POST' }),
-  validateComparison: (id) => request(`/api/comparisons/${id}/validate/`, { method: 'POST' }),
-  compareComparison: (id, fuzzyThreshold) =>
-    request(`/api/comparisons/${id}/compare/`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(fuzzyThreshold !== undefined ? { fuzzy_threshold: fuzzyThreshold } : {}),
-    }),
-
-  // Reads
   listComparisons: (params = {}) => {
-    const qs = new URLSearchParams();
-    Object.entries(params).forEach(([k, v]) => {
-      if (v) qs.set(k, v);
-    });
-    const suffix = qs.toString() ? `?${qs.toString()}` : '';
-    return request(`/api/comparisons/${suffix}`);
+    const qs = new URLSearchParams(params).toString();
+    return request(`/comparisons/${qs ? `?${qs}` : ""}`);
   },
-  getComparison: (id) => request(`/api/comparisons/${id}/`),
-  getComparisonResults: (id) => request(`/api/comparisons/${id}/results/`),
-
-  // Review
-  submitReview: (id, payload) =>
-    request(`/api/comparisons/${id}/review/`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+  getComparisonDetail: (id) => request(`/comparisons/${id}/`),
+  getComparisonResults: (id) => request(`/comparisons/${id}/results/`),
+  reviewComparison: (id, payload) =>
+    request(`/comparisons/${id}/review/`, {
+      method: "POST",
       body: JSON.stringify(payload),
     }),
 
-  // Audit
-  getComparisonAudit: (id) => request(`/api/comparisons/${id}/audit/`),
+  getComparisonAudit: (id) => request(`/comparisons/${id}/audit/`),
   getGlobalAudit: (params = {}) => {
-    const qs = new URLSearchParams();
-    Object.entries(params).forEach(([k, v]) => {
-      if (v) qs.set(k, v);
-    });
-    const suffix = qs.toString() ? `?${qs.toString()}` : '';
-    return request(`/api/audit/${suffix}`);
+    const qs = new URLSearchParams(params).toString();
+    return request(`/audit/${qs ? `?${qs}` : ""}`);
   },
-
-  // Analytics
-  getAnalytics: () => request('/api/analytics/'),
-
-  // Direct URLs
-  getReportUrl: (id, format = 'pdf') => `${API_BASE}/api/comparisons/${id}/report/?format=${format}`,
-  getDocumentPreviewUrl: (id, side) => `${API_BASE}/api/comparisons/${id}/document/${side}/`,
+  getAnalytics: () => request("/analytics/"),
+  getSamples: () => request("/samples/"),
+  loadSamplePair: (payload) =>
+    request("/samples/load/", { method: "POST", body: JSON.stringify(payload) }),
 };
+
+export default api;

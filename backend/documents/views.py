@@ -7,7 +7,8 @@ import uuid
 from django.conf import settings
 from django.http import FileResponse, HttpResponse
 from rest_framework import status
-from rest_framework.decorators import api_view
+from rest_framework.decorators import api_view, permission_classes
+from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 
 from comparison import compare_documents
@@ -37,7 +38,41 @@ def _strip_private_keys(record: dict) -> dict:
     return clean
 
 
+def _filter_shared_validation(
+    val_result: dict,
+    fields_a: dict,
+    fields_b: dict,
+) -> dict:
+    """
+    Suppresses MISSING_MANDATORY_FIELD errors for attributes that exist in only one
+    document so heterogeneous documents are validated strictly on shared attributes.
+    """
+    present_a = {
+        k for k, v in (fields_a or {}).items()
+        if (v.get("raw_value") if isinstance(v, dict) else v) not in (None, "")
+    }
+    present_b = {
+        k for k, v in (fields_b or {}).items()
+        if (v.get("raw_value") if isinstance(v, dict) else v) not in (None, "")
+    }
+    shared_fields = present_a & present_b
+
+    filtered_errors = [
+        err for err in (val_result.get("errors") or [])
+        if not (
+            err.get("error_type") == "MISSING_MANDATORY_FIELD"
+            and err.get("field_name") not in shared_fields
+        )
+    ]
+    updated = dict(val_result)
+    updated["errors"] = filtered_errors
+    updated["error_count"] = len(filtered_errors)
+    updated["is_valid"] = len(filtered_errors) == 0
+    return updated
+
+
 @api_view(["GET"])
+@permission_classes([AllowAny])
 def health_check(request):
     repo = get_repository()
     return Response(
@@ -160,10 +195,11 @@ def upload_comparison(request):
         }
     )
 
+    actor_name = getattr(request.user, "username", None) or request.data.get("actor", "user")
     repo.append_audit_event(
         comparison_id=comp_id,
         event_type="DOCUMENTS_UPLOADED",
-        actor=request.data.get("actor", "user"),
+        actor=actor_name,
         summary=f"Uploaded '{doc_a.name}' (Doc A) and '{doc_b.name}' (Doc B) for schema '{schema['name']}' v{schema['version']}.",
         details={
             "doc_a_filename": doc_a.name,
@@ -279,12 +315,14 @@ def validate_comparison(request, comp_id):
     schema = record["schema_snapshot"]
     schema_fields = schema.get("fields", [])
 
-    # Re-normalize from current extracted fields (supports manual corrections cleanly)
-    norm_a, norm_meta_a = normalize_document_fields(schema_fields, record.get("doc_a_extracted_fields") or {})
-    norm_b, norm_meta_b = normalize_document_fields(schema_fields, record.get("doc_b_extracted_fields") or {})
+    raw_a = record.get("doc_a_extracted_fields") or {}
+    raw_b = record.get("doc_b_extracted_fields") or {}
 
-    val_a = validate_document("A", schema, record.get("doc_a_extracted_fields") or {}, norm_a, norm_meta_a)
-    val_b = validate_document("B", schema, record.get("doc_b_extracted_fields") or {}, norm_b, norm_meta_b)
+    norm_a, norm_meta_a = normalize_document_fields(schema_fields, raw_a)
+    norm_b, norm_meta_b = normalize_document_fields(schema_fields, raw_b)
+
+    val_a = _filter_shared_validation(validate_document("A", schema, raw_a, norm_a, norm_meta_a), raw_a, raw_b)
+    val_b = _filter_shared_validation(validate_document("B", schema, raw_b, norm_b, norm_meta_b), raw_a, raw_b)
 
     updated = repo.update_comparison(
         str(comp_id),
@@ -331,14 +369,16 @@ def compare_comparison(request, comp_id):
         except (ValueError, TypeError):
             pass
 
-    # Ensure validation results exist
+    raw_a = record.get("doc_a_extracted_fields") or {}
+    raw_b = record.get("doc_b_extracted_fields") or {}
+
     val_a = record.get("doc_a_validation")
     val_b = record.get("doc_b_validation")
     if not val_a or not val_b:
-        norm_a, norm_meta_a = normalize_document_fields(schema.get("fields", []), record.get("doc_a_extracted_fields") or {})
-        norm_b, norm_meta_b = normalize_document_fields(schema.get("fields", []), record.get("doc_b_extracted_fields") or {})
-        val_a = validate_document("A", schema, record.get("doc_a_extracted_fields") or {}, norm_a, norm_meta_a)
-        val_b = validate_document("B", schema, record.get("doc_b_extracted_fields") or {}, norm_b, norm_meta_b)
+        norm_a, norm_meta_a = normalize_document_fields(schema.get("fields", []), raw_a)
+        norm_b, norm_meta_b = normalize_document_fields(schema.get("fields", []), raw_b)
+        val_a = _filter_shared_validation(validate_document("A", schema, raw_a, norm_a, norm_meta_a), raw_a, raw_b)
+        val_b = _filter_shared_validation(validate_document("B", schema, raw_b, norm_b, norm_meta_b), raw_a, raw_b)
     else:
         norm_a = record.get("doc_a_normalized_fields") or {}
         norm_b = record.get("doc_b_normalized_fields") or {}
@@ -347,8 +387,8 @@ def compare_comparison(request, comp_id):
 
     comp_result = compare_documents(
         schema=schema,
-        doc_a_extracted=record.get("doc_a_extracted_fields") or {},
-        doc_b_extracted=record.get("doc_b_extracted_fields") or {},
+        doc_a_extracted=raw_a,
+        doc_b_extracted=raw_b,
         doc_a_normalized=norm_a,
         doc_b_normalized=norm_b,
         doc_a_meta=norm_meta_a,
@@ -457,6 +497,8 @@ def comparison_results(request, comp_id):
             "reviewer_id": record["reviewer_id"],
             "summary": comp.get("summary", {}),
             "rows": comp.get("rows", []),
+            "skipped_rows": comp.get("skipped_rows", []),
+            "common_fields": comp.get("common_fields", []),
             "validation_errors": (val_a.get("errors") or []) + (val_b.get("errors") or []),
             "doc_a_validation": val_a,
             "doc_b_validation": val_b,
@@ -474,14 +516,17 @@ def review_comparison(request, comp_id):
         return Response({"error": "Comparison record not found."}, status=status.HTTP_404_NOT_FOUND)
 
     action = (request.data.get("action") or "correct").strip().lower()
-    reviewer_id = (request.data.get("reviewer_id") or "").strip() or "reviewer"
+    reviewer_id = (
+        (request.data.get("reviewer_id") or "").strip()
+        or getattr(request.user, "username", None)
+        or "reviewer"
+    )
     notes = (request.data.get("notes") or request.data.get("reason") or "").strip()
     corrections_input = request.data.get("corrections") or []
 
     schema = record["schema_snapshot"]
     schema_fields = schema.get("fields", [])
 
-    # Preserve original OCR extracted fields untouched; apply corrections to active working copy
     fields_a = deepcopy(record.get("doc_a_extracted_fields") or {})
     fields_b = deepcopy(record.get("doc_b_extracted_fields") or {})
     correction_log = list(record.get("manual_corrections") or [])
@@ -535,8 +580,8 @@ def review_comparison(request, comp_id):
     if action in ("correct", "revalidate", "recompare") or applied_corrections:
         norm_a, norm_meta_a = normalize_document_fields(schema_fields, fields_a)
         norm_b, norm_meta_b = normalize_document_fields(schema_fields, fields_b)
-        val_a = validate_document("A", schema, fields_a, norm_a, norm_meta_a)
-        val_b = validate_document("B", schema, fields_b, norm_b, norm_meta_b)
+        val_a = _filter_shared_validation(validate_document("A", schema, fields_a, norm_a, norm_meta_a), fields_a, fields_b)
+        val_b = _filter_shared_validation(validate_document("B", schema, fields_b, norm_b, norm_meta_b), fields_a, fields_b)
         comp_result = compare_documents(
             schema=schema,
             doc_a_extracted=fields_a,
